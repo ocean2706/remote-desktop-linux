@@ -172,7 +172,7 @@ async def _bridge_terminal_ws(ws_reader: asyncio.StreamReader, ws_writer: asynci
                               target_host: str, target_port: int,
                               audit_log: str = "/tmp/molcajete-terminal-audit.jsonl"):
     """Lightweight text-only WebSocket bridge for SSH/terminal with structured audit logging."""
-    tcp_reader, tcp_writer = await asyncio.open_connection(target_host, target_port)
+    import pty, os, fcntl, termios, struct as _st
 
     def log_event(direction: str, data: bytes):
         try:
@@ -180,6 +180,59 @@ async def _bridge_terminal_ws(ws_reader: asyncio.StreamReader, ws_writer: asynci
                 f.write(json.dumps({"ts": time.time(), "dir": direction, "text": data.decode("utf-8", errors="replace")}) + "\n")
         except OSError:
             pass
+
+    if target_port in (3389, 4489):
+        master_fd, slave_fd = pty.openpty()
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, _st.pack("HHHH", 32, 120, 0, 0))
+        proc = await asyncio.create_subprocess_exec(
+            "/bin/bash", "-i",
+            stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+            start_new_session=True,
+        )
+        os.close(slave_fd)
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[bytes] = asyncio.Queue()
+
+        def on_pty_read():
+            try:
+                data = os.read(master_fd, 4096)
+                if data:
+                    q.put_nowait(data)
+                else:
+                    q.put_nowait(b"")
+            except OSError:
+                q.put_nowait(b"")
+
+        loop.add_reader(master_fd, on_pty_read)
+
+        async def ws_to_pty():
+            while True:
+                frame = await _read_ws_frame(ws_reader)
+                if frame is None or frame[0] == 0x08:
+                    break
+                if frame[0] in (0x01, 0x02):
+                    log_event("in", frame[1])
+                    os.write(master_fd, frame[1])
+
+        async def pty_to_ws():
+            while True:
+                data = await q.get()
+                if not data:
+                    break
+                log_event("out", data)
+                ws_writer.write(_encode_ws_frame(0x01, data))
+                await ws_writer.drain()
+
+        try:
+            await asyncio.gather(ws_to_pty(), pty_to_ws(), return_exceptions=True)
+        finally:
+            loop.remove_reader(master_fd)
+            os.close(master_fd)
+            if proc.returncode is None:
+                proc.terminate()
+        return
+
+    tcp_reader, tcp_writer = await asyncio.open_connection(target_host, target_port)
 
     async def ws_to_tcp():
         while True:
