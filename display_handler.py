@@ -104,13 +104,43 @@ class XvfbManager:
         return self._proc is not None and self._proc.poll() is None
 
 
+def _handle_xwayland_auth() -> Optional[str]:
+    """Handle Xauthority for mutter/Xwayland setups.
+
+    Modern GNOME under Wayland uses a special auth file instead of ~/.Xauthority.
+    python-xlib needs a proper .Xauthority file to connect.
+
+    Returns the display string if we successfully set up auth, None otherwise.
+    """
+    # Look for mutter's Xwayland auth cookie (e.g. /run/user/1000/.mutter-Xwaylandauth.XXXXX)
+    user_dir = Path(f"/run/user/{os.getuid()}")
+    if not user_dir.exists():
+        return None
+
+    # Find the mutter Xwayland auth file (globally unique name pattern)
+    for f in sorted(user_dir.iterdir()):
+        name = str(f.name)
+        if "mutter-Xwaylandauth" in name:
+            # Copy it to ~/.Xauthority so python-xlib can use it
+            xauth_dst = Path.home() / ".Xauthority"
+            try:
+                import shutil
+                shutil.copy2(str(f), str(xauth_dst))
+                os.chmod(str(xauth_dst), 0o600)
+                return ":0"  # Xwayland uses display :0
+            except (OSError, PermissionError):
+                pass
+    return None
+
+
 def find_existing_display() -> Tuple[Optional[str], Optional[int]]:
     """Look for a running X server. Returns (display_str, pid) or (None, None).
 
     Search order:
       1. $DISPLAY env var (current shell's display)
       2. /tmp/.X11-unix/X* socket files
-      3. xdotool query for X servers
+      3. Handle mutter/Xwayland auth if needed
+      4. Try to find via ps — look for Xorg / Xwayland processes
     """
     # 1. Check current session's DISPLAY
     disp = os.environ.get("DISPLAY")
@@ -132,10 +162,15 @@ def find_existing_display() -> Tuple[Optional[str], Optional[int]]:
             disp_str = f":{display_num}"
             # Quick test: can we open it? (don't actually connect, just check existence)
             pid = _find_x_server_pid(disp_str)
-            if pid:
+            if pid is not None:
                 return disp_str, pid
 
-    # 3. Try to find via ps — look for Xorg / Xwayland processes
+    # 3. Handle Xwayland auth — try to use mutter's cookie file
+    xwayland_disp = _handle_xwayland_auth()
+    if xwayland_disp:
+        return xwayland_disp, 0
+
+    # 4. Try to find via ps — look for Xorg / Xwayland processes
     try:
         result = subprocess.run(
             ["pgrep", "-f", "Xorg|Xwayland|xinit"],

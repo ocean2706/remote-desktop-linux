@@ -1,3 +1,28 @@
-# Dependencies for Linux RDP Server (development)
-python-xlib>=0.33        # X11 protocol access and XShm capture
-lz4>=1.0                 # Frame compression (optional, improves bandwidth ~5-10x)
+# Core X11/Wayland support
+python-xlib>=0.33        # XShm capture, XTest input injection
+
+# Async networking
+asyncio-websocket>=0.7   # WebSocket transport layer
+websockets>=12.0         # Modern async WebSocket (alternative)
+
+# Compression
+lz4>=4.3                 # Fast lossless compression (SPICE/RustDesk style)
+zstandard>=0.22          # Zstd compression (RustDesk alternative)
+
+# Encryption
+cryptography>=42.0       # X25519 + XSalsa20-Poly1305 (NaCl equivalent)
+
+# Protocol Buffers (optional, for RustDesk-style typed messages)
+protobuf>=5.0            # Clean message framing and serialization
+
+# Video encoding (optional, for H.264/VP8 regions)
+av>=11.0                 # PyAV bindings to libav/ffmpeg
+orjson>=3.9              # Fast JSON serialization with bytes support
+
+# PipeWire integration (Wayland screencast)
+pygobject>=3.48          # GObject introspection for PipeWire D-Bus API
+gi                         # GStreamer + PipeWire via GObject
+
+# Testing & utilities
+pytest-asyncio>=0.23     # Async test framework
+pytest-timeout>=2.2      # Test timeout enforcement

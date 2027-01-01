@@ -95,7 +95,8 @@ def decode_auth_response(payload: bytes) -> tuple[int, bytes]:
     """Extract session_id and password from AUTH_RESPONSE."""
     if len(payload) < 36:
         raise ProtocolError("AUTH_RESPONSE too short")
-    sid, pw = struct.unpack("<I", payload[:4]), payload[4:]
+    sid, = struct.unpack("<I", payload[:4])
+    pw = payload[4:]
     return sid, pw
 
 
@@ -148,18 +149,23 @@ def decode_screen_frame(raw: bytes):
     """Decode a screen frame from received bytes."""
     idx = 0
 
-    # Check compression flag (first byte if present)
-    if len(raw) > 0 and raw[0] == 0x01:
+    # Check LZ4 compression flag (0x01 followed by LZ4 frame magic 0x04 0x22 0x4D 0x18)
+    if len(raw) >= 5 and raw[0] == 0x01 and raw[1:5] == b"\x04\x22\x4d\x18":
         try:
             import lz4.frame
             raw = lz4.frame.decompress(raw[1:])
             idx = 0
-        except Exception:
-            pass
+        except ImportError as exc:
+            raise ProtocolError("Received LZ4-compressed frame, but 'lz4' package is not installed") from exc
+        except Exception as exc:
+            raise ProtocolError(f"Failed to decompress LZ4 screen frame: {exc}") from exc
 
-    # Parse header
-    w, h, bpp, _, num_rects = struct.unpack("<HHBBH", raw[idx:idx + 11])
-    idx += 11
+    if len(raw) < idx + 8:
+        raise ProtocolError("Screen frame header too short")
+
+    # Parse 8-byte header: width(2B) + height(2B) + bpp(1B) + reserved(1B) + num_rects(2B)
+    w, h, bpp, _, num_rects = struct.unpack("<HHBBH", raw[idx:idx + 8])
+    idx += 8
 
     dirty_rects = []
     for _ in range(num_rects):
@@ -195,7 +201,7 @@ def decode_mouse_move(payload: bytes):
 def decode_mouse_click(payload: bytes):
     if len(payload) < 6:
         raise ProtocolError("MOUSE_CLICK payload too short")
-    x, y, button, pressed = struct.unpack("<HHB?", payload[:7])
+    x, y, button, pressed = struct.unpack("<HHB?", payload[:6])
     return x, y, button, pressed
 
 

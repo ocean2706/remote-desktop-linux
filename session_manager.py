@@ -72,9 +72,13 @@ class SessionManager:
         # --- No real display + not console → spawn Xvfb ---
         needs_xvfb = self.config.headless or not detect_any_x_server()
         if cfg.display is None:  # no explicit override
-            detected, _ = probe_display(self.config)
-            if detected:
-                return detected
+            # In headless mode, skip detection and force Xvfb spawn
+            if self.config.headless:
+                pass  # fall through to _spawn_virtual_session below
+            else:
+                detected, _ = probe_display(self.config)
+                if detected:
+                    return detected
 
         # Spawn Xvfb for this session
         return self._spawn_virtual_session(cfg)
@@ -140,7 +144,7 @@ class SessionManager:
     def _spawn_virtual_session(self, cfg: SessionConfig) -> str:
         """Create a new Xvfb-backed virtual session."""
         print(f"[session] Spawning virtual session '{cfg.name}' "
-              f"({self.config.xfb_width}x{self.config.xfb_height}x{self.config.depth})")
+              f"({self.config.xfb_width}x{self.config.xfb_height}x{self.config.xfb_depth})")
 
         self._xvfb_mgr = XvfbManager(
             width=self.config.xfb_width,
@@ -176,7 +180,8 @@ class SessionManager:
     def shutdown(self):
         """Clean up all sessions and stop Xvfb."""
         print("[session] Shutting down all sessions")
-        self._xvfb_mgr.stop()
+        if self._xvfb_mgr:
+            self._xvfb_mgr.stop()
         with self._lock:
             for name, sess in self._sessions.items():
                 if sess.pid:

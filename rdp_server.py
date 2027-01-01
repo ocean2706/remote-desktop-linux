@@ -107,14 +107,69 @@ class RDPServer:
         self._running = False
         self.session_mgr.shutdown()
 
+    # ── Protocol detection and error handling ────────────────────────────
+
+    def _detect_protocol(self, sock: socket.socket) -> str | None:
+        """Detect if client speaks standard RDP or our custom protocol.
+        
+        Returns 'rdp' for standard RDP clients,
+                'custom' for our native protocol,
+                None if detection fails (socket closed).
+        """
+        try:
+            # Peek at first few bytes without consuming them
+            data = sock.recv(16, socket.MSG_PEEK)
+            if not data:
+                return None  # Client disconnected immediately
+
+            # Check for our custom protocol magic: b"RDP\x03"
+            if len(data) >= 4 and data[:4] == proto.MAGIC:
+                return 'custom'
+
+            # Standard RDP starts with TPKT header: 0x03 0x00 (version=3, length)
+            if len(data) >= 2 and data[0:1] == b'\x03' and data[1:2] in (b'\x00', b'\x87'):
+                return 'rdp'
+
+            # Unknown protocol - timeout and close
+            print(f"[server] Unknown protocol from {sock.getpeername()} - closing")
+            sock.close()
+            return None
+
+        except (BlockingIOError, OSError):
+            return None  # No data available yet
+        except Exception as e:
+            print(f"[server] Protocol detection error: {e}")
+            sock.close()
+            return None
+
+    def _send_error_message(self, sock: socket.socket, message: bytes):
+        """Send a plain-text error message and close the connection."""
+        try:
+            # Send length prefix + message (simple protocol)
+            header = struct.pack('!I', len(message))
+            sock.sendall(header + message)
+        except Exception:
+            pass
+        finally:
+            sock.close()
+
     # ── Client connection handler ────────────────────────────────────────
 
     def _handle_client(self, client_sock: socket.socket, addr):
         """Handle one client connection end-to-end."""
         try:
-            client_sock.settimeout(5.0)  # auth phase timeout
+            # Detect protocol type (RDP vs custom)
+            proto_type = self._detect_protocol(client_sock)
+            if not proto_type:
+                return  # _detect_protocol handles disconnect
 
-            # Phase 1: Authentication
+            if proto_type == 'rdp':
+                print(f"[client {addr[0]}] Standard RDP client detected — not supported")
+                print(f"[client {addr[0]}] Use native client: python3 rdp_client.py --host {self.config.host} --port {self.config.port}")
+                self._send_error_message(client_sock, b"This server uses a custom protocol. Please use the native Python client (rdp_client.py) instead of Remmina/mstsc.")
+                return
+
+            # Phase 1: Authentication (custom protocol)
             if not self._authenticate(client_sock):
                 return
 

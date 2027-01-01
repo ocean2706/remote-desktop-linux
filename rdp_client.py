@@ -65,53 +65,52 @@ class RDPClient:
             return True
 
         try:
-            # Receive AUTH_REQUEST from server
-            data = self._recv_exact(10)
-            if not data:
+            # Receive AUTH_REQUEST frame from server
+            decoded = self._recv_frame(timeout=5.0)
+            if not decoded:
                 return False
-            ftype, payload = proto.decode_frame(data)
+            ftype, _ = decoded
             if ftype != proto.FrameType.AUTH_REQUEST:
                 return False
 
-            # Build response: hash(password) as the "password"
-            pw_hash = hashlib.sha256(password.encode()).digest()
-            resp_payload = struct.pack("<I", 0) + pw_hash  # session_id=0 is fine for simple auth
-            self.sock.send(proto.encode_frame(proto.FrameType.AUTH_RESPONSE, resp_payload))
+            # Build response: SHA-256 hex digest matching rdp_server.py
+            pw_hash = hashlib.sha256(password.encode()).hexdigest().encode()
+            resp_payload = struct.pack("<I", 0) + pw_hash
+            self.sock.sendall(proto.encode_frame(proto.FrameType.AUTH_RESPONSE, resp_payload))
 
             # Wait for AUTH_OK or AUTH_FAIL
-            data = self._recv_exact(10)
-            if not data:
+            decoded2 = self._recv_frame(timeout=5.0)
+            if not decoded2:
                 return False
-            ftype2, _ = proto.decode_frame(data)
+            ftype2, _ = decoded2
             return ftype2 == proto.FrameType.AUTH_OK
 
-        except (struct.error, ConnectionError):
+        except (struct.error, ConnectionError, proto.ProtocolError):
             return False
 
     def run_session(self, on_frame=None):
         """Main session loop — receive frames and forward input.
 
         `on_frame` is a callback receiving (width, height, pixels) tuples.
-        The default tkinter renderer in main() passes one to this.
         """
         self._running = True
+        recv_buf = bytearray()
 
         while self._running:
             try:
-                # Non-blocking receive for both screen frames and input responses
-                data = self._recv_available(65536)
-                if not data:
+                chunk = self._recv_available(65536)
+                if chunk is None:
                     break
+                if chunk:
+                    recv_buf.extend(chunk)
 
-                offset = 0
-                while offset < len(data):
-                    frame_data = data[offset:]
-                    result = proto.decode_frame(frame_data)
+                while len(recv_buf) >= 10:
+                    result = proto.decode_frame(bytes(recv_buf))
                     if not result:
                         break
 
                     ftype, payload = result
-                    offset += 10 + len(payload)
+                    del recv_buf[:10 + len(payload)]
 
                     if ftype == proto.FrameType.SCREEN_FRAME and on_frame:
                         try:
@@ -121,18 +120,18 @@ class RDPClient:
                             print(f"[client] Frame decode error: {e}")
 
                     elif ftype == proto.FrameType.PING:
-                        self.sock.send(proto.encode_frame(proto.FrameType.PONG, b"pong"))
+                        self.sock.sendall(proto.encode_frame(proto.FrameType.PONG, b"pong"))
 
-            except ConnectionError:
+            except (ConnectionError, proto.ProtocolError) as e:
+                print(f"[client] Session error: {e}")
                 break
 
-        if self.sock:
-            self._running = False
+        self._running = False
 
     def send_mouse_move(self, x: int, y: int):
         """Send mouse position to server."""
         try:
-            self.sock.send(proto.encode_frame(
+            self.sock.sendall(proto.encode_frame(
                 proto.FrameType.MOUSE_MOVE, proto.encode_mouse_move(x, y)
             ))
         except (BrokenPipeError, OSError):
@@ -141,7 +140,7 @@ class RDPClient:
     def send_mouse_click(self, button: int, pressed: bool):
         """Send mouse button event to server."""
         try:
-            self.sock.send(proto.encode_frame(
+            self.sock.sendall(proto.encode_frame(
                 proto.FrameType.MOUSE_CLICK, proto.encode_mouse_click(0, 0, button, pressed)
             ))
         except (BrokenPipeError, OSError):
@@ -149,7 +148,7 @@ class RDPClient:
 
     def send_key_down(self, keycode: int):
         try:
-            self.sock.send(proto.encode_frame(
+            self.sock.sendall(proto.encode_frame(
                 proto.FrameType.KEY_DOWN, proto.encode_key_event(keycode, True)
             ))
         except (BrokenPipeError, OSError):
@@ -157,13 +156,14 @@ class RDPClient:
 
     def send_key_up(self, keycode: int):
         try:
-            self.sock.send(proto.encode_frame(
+            self.sock.sendall(proto.encode_frame(
                 proto.FrameType.KEY_UP, proto.encode_key_event(keycode, False)
             ))
         except (BrokenPipeError, OSError):
             pass
 
     def close(self):
+        self._running = False
         if self.sock:
             try:
                 self.sock.close()
@@ -172,22 +172,37 @@ class RDPClient:
 
     # ── Socket helpers ───────────────────────────────────────────────────
 
-    def _recv_exact(self, n: int) -> bytes | None:
+    def _recv_exact(self, n: int, timeout: float = 5.0) -> bytes | None:
         """Receive exactly N bytes."""
         import select
-        buf = b""
+        buf = bytearray()
+        deadline = time.monotonic() + timeout
         while len(buf) < n:
-            ready, _, _ = select.select([self.sock], [], [], 1.0)
-            if not ready:
+            remaining = max(0.0, deadline - time.monotonic())
+            if remaining == 0.0:
                 return None
+            ready, _, _ = select.select([self.sock], [], [], min(1.0, remaining))
+            if not ready:
+                continue
             chunk = self.sock.recv(n - len(buf))
             if not chunk:
                 return None
-            buf += chunk
-        return buf
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _recv_frame(self, timeout: float = 5.0) -> tuple[int, bytes] | None:
+        """Receive a complete protocol frame."""
+        header = self._recv_exact(10, timeout=timeout)
+        if not header:
+            return None
+        _, _, ftype, plen = struct.unpack("<4sBBI", header)
+        payload = self._recv_exact(plen, timeout=timeout) if plen > 0 else b""
+        if payload is None:
+            return None
+        return proto.decode_frame(header + payload)
 
     def _recv_available(self, max_n: int) -> bytes | None:
-        """Receive whatever's available right now."""
+        """Receive whatever's available right now. Returns b'' on idle, None on EOF/error."""
         import select
         ready, _, _ = select.select([self.sock], [], [], 0.1)
         if not ready:
@@ -203,72 +218,109 @@ class RDPClient:
 
 try:
     import tkinter as tk
-    from PIL import Image, ImageTk
+
+    try:
+        from PIL import Image, ImageTk
+        HAS_PIL_TK = True
+    except ImportError:
+        HAS_PIL_TK = False
 
     def render_loop(client: RDPClient):
         """Main loop with tkinter window for display."""
         root = tk.Tk()
         root.title(f"Remote Desktop — {client.host}:{client.port}")
-        root.protocol("WM_DELETE_WINDOW", lambda: (setattr(client, '_running', False), root.destroy()))
+        root.geometry("1280x720")
+        root.configure(bg="black")
 
-        canvas = tk.Canvas(root, highlightthickness=0)
+        def on_close():
+            client.close()
+            root.destroy()
+
+        root.protocol("WM_DELETE_WINDOW", on_close)
+
+        canvas = tk.Canvas(root, bg="black", highlightthickness=0)
         canvas.pack(fill=tk.BOTH, expand=True)
+        canvas.focus_set()
+
+        status_text = canvas.create_text(
+            20, 20, anchor=tk.NW, fill="#d0d0d0",
+            text=f"Connected to {client.host}:{client.port} — waiting for screen frames..."
+        )
 
         photo = None  # hold reference to prevent GC
+        remote_size = [1, 1]
 
-        def on_frame(width, height, pixel_data):
+        def update_ui(width: int, height: int, pixel_data: bytes):
             nonlocal photo
             try:
-                img = Image.frombytes("RGB", (width, height), pixel_data)
-                # Resize to fit window if needed
-                win_w, win_h = root.winfo_width(), root.winfo_height()
-                if win_w > 0 and win_h > 0:
-                    ratio = min(win_w / width, win_h / height)
-                    img = img.resize((int(width * ratio), int(height * ratio)), Image.LANCZOS)
+                if not root.winfo_exists():
+                    return
+                remote_size[0] = max(1, width)
+                remote_size[1] = max(1, height)
+                win_w = max(1, canvas.winfo_width())
+                win_h = max(1, canvas.winfo_height())
 
-                photo = ImageTk.PhotoImage(img)
+                if HAS_PIL_TK:
+                    img = Image.frombytes("RGB", (width, height), pixel_data)
+                    if win_w > 1 and win_h > 1 and (win_w != width or win_h != height):
+                        ratio = min(win_w / width, win_h / height)
+                        img = img.resize((max(1, int(width * ratio)), max(1, int(height * ratio))), Image.LANCZOS)
+                    photo = ImageTk.PhotoImage(img)
+                else:
+                    ppm = f"P6\n{width} {height}\n255\n".encode("ascii") + pixel_data
+                    photo = tk.PhotoImage(data=ppm, format="PPM")
+
                 canvas.delete("all")
-                canvas.create_image(width // 2, height // 2, image=photo, anchor=tk.CENTER)
+                canvas.create_image(win_w // 2, win_h // 2, image=photo, anchor=tk.CENTER)
             except Exception as e:
                 print(f"[render] Error updating display: {e}")
 
+        def on_frame(width, height, pixel_data):
+            if client._running:
+                try:
+                    root.after(0, update_ui, width, height, pixel_data)
+                except tk.TclError:
+                    pass
+
         # ── Input capture via tkinter bindings ────────────────────────
         def on_mouse_move(event):
-            client.send_mouse_move(event.x, event.y)
+            client.send_mouse_move(max(0, event.x), max(0, event.y))
 
-        def on_click(event):
-            pressed = "Press" in event.type  # ButtonPress vs ButtonRelease
+        def on_press(event):
             button = {1: 1, 2: 2, 3: 3}.get(event.num, 1)
-            client.send_mouse_click(button, pressed)
+            client.send_mouse_click(button, True)
+
+        def on_release(event):
+            button = {1: 1, 2: 2, 3: 3}.get(event.num, 1)
+            client.send_mouse_click(button, False)
 
         def on_key(event):
-            # Tkinter gives us keysym; for simplicity we send it as a virtual keycode.
-            # A production client would map keysyms to X11 keycodes server-side or via protocol negotiation.
-            client.send_key_down(ord(event.char) if event.char else 0)
+            client.send_key_down(ord(event.char) if event.char else event.keycode)
 
         def on_key_release(event):
-            client.send_key_up(ord(event.char) if event.char else 0)
+            client.send_key_up(ord(event.char) if event.char else event.keycode)
 
         canvas.bind("<Motion>", on_mouse_move)
-        canvas.bind("<Button-1>", on_click)
-        canvas.bind("<ButtonRelease-1>", on_click)
-        canvas.bind("<Button-3>", on_click)   # right click
-        canvas.bind("<ButtonRelease-3>", on_click)
+        canvas.bind("<ButtonPress-1>", on_press)
+        canvas.bind("<ButtonRelease-1>", on_release)
+        canvas.bind("<ButtonPress-2>", on_press)
+        canvas.bind("<ButtonRelease-2>", on_release)
+        canvas.bind("<ButtonPress-3>", on_press)
+        canvas.bind("<ButtonRelease-3>", on_release)
         canvas.bind("<KeyPress>", on_key)
         canvas.bind("<KeyRelease>", on_key_release)
 
-        print(f"[client] Window opened — move mouse and type to interact")
+        recv_thread = threading.Thread(target=client.run_session, args=(on_frame,), daemon=True)
+        recv_thread.start()
+
+        print("[client] Window opened — waiting for frames")
         root.mainloop()
 
 except ImportError:
     def render_loop(client):
-        """Fallback: headless mode, just show a message."""
-        print("[client] PIL/tkinter not available; running in headless receive-only mode")
-        count = 0
-        while client._running:
-            time.sleep(1)
-            count += 1
-        print(f"[client] Session ended after {count} seconds")
+        """Fallback: headless mode."""
+        print("[client] tkinter not available; running in headless receive-only mode")
+        client.run_session(on_frame=lambda w, h, data: print(f"[client] Received frame {w}x{h} ({len(data)} bytes)"))
 
 
 # ── Entry point ─────────────────────────────────────────────────────────────

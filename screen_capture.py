@@ -106,7 +106,7 @@ class ScreenCapture:
 
     def _capture_xshm(self, w: int, h: int) -> CaptureResult:
         """XShm-based capture — the fast path."""
-        dpy = self._dpy!  # type: ignore[assignment]
+        dpy = self._dpy
 
         # Create a shared memory segment (server-side allocation avoids copy)
         bpp = 3  # bytes per pixel (RGB24)
