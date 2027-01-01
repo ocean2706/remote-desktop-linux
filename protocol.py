@@ -34,7 +34,7 @@ from enum import IntEnum
 from typing import Optional
 
 
-MAGIC = b"\x52\x44\x50\x03"  # "RDP" + version byte
+MAGIC = b"\x52\x44\x54\x03"  # "RDT" + version byte (RDTP)
 
 
 class FrameType(IntEnum):
@@ -51,6 +51,14 @@ class FrameType(IntEnum):
     RESIZE_ACK = 0x0B
     PING = 0x0C
     PONG = 0x0D
+    CLIPBOARD_SET = 0x0E
+    CLIPBOARD_REQUEST = 0x0F
+    INVITE_CREATE = 0x10
+    INVITE_TOKEN = 0x11
+    AUDIO_DATA = 0x12
+    FILE_OFFER = 0x13
+    FILE_CHUNK = 0x14
+    SESSION_LIST = 0x15
 
 
 # ── Frame encoding/decoding ─────────────────────────────────────────────────
@@ -71,8 +79,8 @@ def decode_frame(data: bytes):
         return None
 
     magic, version, ftype, plen = struct.unpack("<4sBBI", data[:10])
-    # Strip version byte from magic check — we only care about the "RDP" prefix
-    if magic[:3] != b"\x52\x44\x50":  # not starting with RDP
+    # Strip version byte from magic check — we only care about the "RDT" prefix
+    if magic[:3] != b"\x52\x44\x54":  # not starting with RDT
         raise ProtocolError(f"Bad magic: {magic!r}")
 
     if len(data) < 10 + plen:
@@ -123,7 +131,7 @@ class ScreenFrame:
 
 def encode_screen_frame(frame: ScreenFrame, compressed: bool = True) -> bytes:
     """Encode a screen frame for transmission."""
-    # Header: width(2B) + height(2B) + bpp(1B) + num_rects(2B)
+    # Header: width(2B) + height(2B) + bpp(1B) + reserved(1B) + num_rects(2B)
     header = struct.pack("<HHBBH",
                          frame.width, frame.height, frame.bpp, 0, len(frame.dirty_rects))
 
@@ -132,15 +140,11 @@ def encode_screen_frame(frame: ScreenFrame, compressed: bool = True) -> bytes:
     for r in frame.dirty_rects:
         rects_payload += struct.pack("<HHHH", r.x, r.y, r.w, r.h)
 
-    # Combine header + rects (we'll fix num_rects later; simplified here)
     combined = header + rects_payload + frame.image_data
 
     if compressed:
-        try:
-            import lz4.frame
-            combined = b"\x01" + lz4.frame.compress(combined, compression_level=3)  # 0x01 = compressed flag
-        except ImportError:
-            pass  # fall through to raw
+        import zlib
+        return b"\x02" + zlib.compress(combined, level=1)
 
     return combined
 
@@ -149,7 +153,9 @@ def decode_screen_frame(raw: bytes):
     """Decode a screen frame from received bytes."""
     idx = 0
 
-    # Check LZ4 compression flag (0x01 followed by LZ4 frame magic 0x04 0x22 0x4D 0x18)
+    # Check compression flag:
+    # 0x01 + LZ4 frame magic (04 22 4d 18) -> LZ4
+    # 0x02 + valid zlib header -> zlib
     if len(raw) >= 5 and raw[0] == 0x01 and raw[1:5] == b"\x04\x22\x4d\x18":
         try:
             import lz4.frame
@@ -159,6 +165,13 @@ def decode_screen_frame(raw: bytes):
             raise ProtocolError("Received LZ4-compressed frame, but 'lz4' package is not installed") from exc
         except Exception as exc:
             raise ProtocolError(f"Failed to decompress LZ4 screen frame: {exc}") from exc
+    elif len(raw) >= 3 and raw[0] == 0x02 and (raw[1] & 0x0F) == 8 and ((raw[1] << 8) | raw[2]) % 31 == 0:
+        try:
+            import zlib
+            raw = zlib.decompress(raw[1:])
+            idx = 0
+        except Exception as exc:
+            raise ProtocolError(f"Failed to decompress zlib screen frame: {exc}") from exc
 
     if len(raw) < idx + 8:
         raise ProtocolError("Screen frame header too short")
@@ -205,8 +218,102 @@ def decode_mouse_click(payload: bytes):
     return x, y, button, pressed
 
 
+def compute_dirty_tiles(prev_rgb: bytes | None, curr_rgb: bytes,
+                        width: int, height: int, tile_size: int = 64) -> tuple[list[DirtyRect], bytes]:
+    """Compare curr_rgb against prev_rgb in tile_size x tile_size blocks.
+
+    Returns (dirty_rects, concatenated_tile_rgb). Empty list means no change.
+    """
+    expected = width * height * 3
+    if prev_rgb is None or len(prev_rgb) != expected or len(curr_rgb) != expected:
+        return [DirtyRect(0, 0, width, height)], curr_rgb
+
+    if prev_rgb == curr_rgb:
+        return [], b""
+
+    rects: list[DirtyRect] = []
+    chunks: list[bytes] = []
+    stride = width * 3
+    prev_mv = memoryview(prev_rgb)
+    curr_mv = memoryview(curr_rgb)
+
+    for ty in range(0, height, tile_size):
+        th = min(tile_size, height - ty)
+        for tx in range(0, width, tile_size):
+            tw = min(tile_size, width - tx)
+            row_len = tw * 3
+            changed = False
+            tile_buf = bytearray(row_len * th)
+            for row in range(th):
+                off = (ty + row) * stride + tx * 3
+                curr_slice = curr_mv[off:off + row_len]
+                if not changed and curr_slice != prev_mv[off:off + row_len]:
+                    changed = True
+                tile_buf[row * row_len:(row + 1) * row_len] = curr_slice
+            if changed:
+                rects.append(DirtyRect(tx, ty, tw, th))
+                chunks.append(bytes(tile_buf))
+
+    return rects, b"".join(chunks)
+
+
+def apply_dirty_tiles(framebuffer: bytearray, width: int, height: int,
+                      dirty_rects: list[DirtyRect], image_data: bytes) -> None:
+    """Patch dirty_rects pixel data into an existing RGB24 framebuffer in-place."""
+    if len(dirty_rects) == 1 and dirty_rects[0].x == 0 and dirty_rects[0].y == 0 \
+            and dirty_rects[0].w == width and dirty_rects[0].h == height:
+        framebuffer[:] = image_data[:width * height * 3]
+        return
+
+    stride = width * 3
+    idx = 0
+    for r in dirty_rects:
+        row_len = r.w * 3
+        for row in range(r.h):
+            dst_off = (r.y + row) * stride + r.x * 3
+            framebuffer[dst_off:dst_off + row_len] = image_data[idx:idx + row_len]
+            idx += row_len
+
+
 def decode_key_event(payload: bytes):
     if len(payload) < 3:
         raise ProtocolError("KEY event payload too short")
     keycode, pressed = struct.unpack("<H?", payload[:3])
     return keycode, pressed
+
+
+# ── Clipboard & Invite encoding ─────────────────────────────────────────────
+
+def encode_clipboard(text: str) -> bytes:
+    """Encode UTF-8 clipboard text."""
+    return text.encode("utf-8", errors="replace")
+
+
+def decode_clipboard(payload: bytes) -> str:
+    """Decode UTF-8 clipboard text."""
+    return payload.decode("utf-8", errors="replace")
+
+
+def encode_auth_credentials(username: str, password: str, session_name: str = "",
+                            read_only: bool = False, invite_token: str = "") -> bytes:
+    """Encode JSON-based PAM/invite auth payload."""
+    import json
+    return json.dumps({
+        "username": username,
+        "password": password,
+        "session_name": session_name,
+        "read_only": read_only,
+        "invite_token": invite_token,
+    }).encode("utf-8")
+
+
+def decode_auth_credentials(payload: bytes) -> dict:
+    """Decode JSON-based PAM/invite auth payload."""
+    import json
+    try:
+        data = json.loads(payload.decode("utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    raise ProtocolError("Invalid AUTH_RESPONSE credentials payload")

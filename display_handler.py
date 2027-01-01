@@ -23,6 +23,89 @@ class DisplayNotFoundError(Exception):
     """Raised when no display server can be found and headless is False."""
 
 
+class HeadlessGnomeSession:
+    """Spawn and manage a headless GNOME Shell (--headless --virtual-monitor) session."""
+
+    def __init__(self, session_name: str, width: int = 1400, height: int = 1050):
+        self.session_name = session_name
+        self.width = width
+        self.height = height
+        self._proc: Optional[subprocess.Popen] = None
+        self.dbus_addr: Optional[str] = None
+
+    def start(self) -> str:
+        import time
+        runtime_dir = Path(f"/tmp/linuxrdp-gnome-{self.session_name}")
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        bus_socket = runtime_dir / "bus"
+        if bus_socket.exists():
+            bus_socket.unlink()
+
+        env = os.environ.copy()
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_socket}"
+        env["XDG_SESSION_TYPE"] = "wayland"
+
+        # Copy-on-Write overlay for $HOME so concurrent sessions share the base
+        # profile without single-instance lock collisions (e.g. browser locks).
+        self._overlay_merged: Optional[Path] = None
+        real_home = Path.home()
+        ov_root = runtime_dir / "overlay"
+        upper = ov_root / "upper"
+        work = ov_root / "work"
+        merged = ov_root / "merged"
+        for d in (upper, work, merged):
+            d.mkdir(parents=True, exist_ok=True)
+        mount_res = subprocess.run(
+            ["sudo", "-n", "mount", "-t", "overlay", "overlay",
+             "-o", f"lowerdir={real_home},upperdir={upper},workdir={work}",
+             str(merged)],
+            capture_output=True,
+        )
+        if mount_res.returncode == 0:
+            self._overlay_merged = merged
+            env["HOME"] = str(merged)
+
+        cmd = [
+            "dbus-daemon", "--session", f"--address=unix:path={bus_socket}", "--fork"
+        ]
+        subprocess.run(cmd, env=env, check=True)
+
+        self._proc = subprocess.Popen(
+            ["gnome-shell", "--headless", "--virtual-monitor", f"{self.width}x{self.height}"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.dbus_addr = f"unix:path={bus_socket}"
+
+        for _ in range(60):
+            if self._proc.poll() is not None:
+                raise RuntimeError(f"gnome-shell --headless exited ({self._proc.returncode})")
+            res = subprocess.run(
+                ["gdbus", "introspect", "--session", "--dest", "org.gnome.Mutter.ScreenCast",
+                 "--object-path", "/org/gnome/Mutter/ScreenCast"],
+                env=env, capture_output=True,
+            )
+            if res.returncode == 0:
+                return self.dbus_addr
+            time.sleep(0.25)
+
+        self.stop()
+        raise RuntimeError("Timed out waiting for headless gnome-shell Mutter ScreenCast")
+
+    def stop(self):
+        if self._proc and self._proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            self._proc = None
+        if getattr(self, "_overlay_merged", None):
+            subprocess.run(["sudo", "-n", "umount", "-l", str(self._overlay_merged)], capture_output=True)
+            self._overlay_merged = None
+
+
 class XvfbManager:
     """Spawn and manage an Xvfb instance for headless operation.
 
@@ -61,7 +144,7 @@ class XvfbManager:
         display_str = f":{self._display_number}"
         cmd = [
             "Xvfb", display_str,
-            f"-screen", f"0:{self.width}x{self.height}x{self.depth}",
+            "-screen", "0", f"{self.width}x{self.height}x{self.depth}",
             "-nolisten", "tcp",    # we talk via our own protocol, not X TCP
             "-noreset",
         ]
@@ -75,10 +158,12 @@ class XvfbManager:
 
         # Give Xvfb a moment to initialize and create its lock file
         import time
+        lock_path = Path(f"/tmp/.X{self._display_number}-lock")
         for _ in range(50):          # up to ~2.5 sec
-            if self._proc.poll() is None:   # still alive?
+            if self._proc.poll() is not None:
+                raise RuntimeError(f"Xvfb crashed immediately (exit {self._proc.returncode})")
+            if lock_path.exists():
                 break
-            raise RuntimeError(f"Xvfb crashed immediately (exit {self._proc.returncode})")
             time.sleep(0.05)
 
         return display_str

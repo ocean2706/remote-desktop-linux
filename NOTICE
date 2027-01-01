@@ -1,0 +1,11 @@
+Linux RDP Protocol & Reference Implementation
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Project Intent & Principles:
+- Freedom of the source: This codebase and wire protocol are open for anyone
+  to use, study, modify, and implement freely.
+- No exclusive lock-in: Do not claim exclusive copyright or patent control
+  over the base protocol or original source code.
+- Commercial use welcome: Commercial products and services may build on top of
+  this work, provided they do not restrict others' freedom to use, implement,
+  or improve this open protocol and source.

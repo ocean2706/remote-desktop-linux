@@ -288,3 +288,48 @@ export DISPLAY=:0
 1. **Primary**: Xwayland + python-xlib + XShm (already tested, works!)
 2. **Fallback**: Weston headless compositor for pure Wayland sessions
 
+
+
+---
+
+## Configurable Session Modes & Protocol Specification
+
+### 1. Session Mode Configuration (`session_mode`)
+The server supports two configurable session behaviors per deployment or user policy:
+
+| Mode | Behavior | Physical Seat Interaction | App Profile Isolation |
+|---|---|---|---|
+| **`single`** | **1 active interactive session** per user. | Remote connection locks the physical seat and attaches to the user's active session; disconnecting leaves the physical seat locked until local unlock. | Not required (only one session exists per user). |
+| **`multi`** | Up to **`max_sessions_per_user`** (default `10`) independent headless virtual sessions per user (`gnome-shell --headless --virtual-monitor`). | Physical seat remains independent; virtual sessions never take over the physical monitor. | Recommended per-session isolation (e.g., separate `XDG_CONFIG_HOME` / `XDG_DATA_HOME` or app profile flags) so single-profile apps do not collide across concurrent sessions. |
+
+### 2. Session Lifecycle, Shadowing & Timeouts
+- **States:** `Active` (client attached) → `Disconnected` (headlessly preserved on disconnect) → `Expired` (cleaned up after `disconnect_ttl_sec`).
+- **Idle Timeout (`idle_timeout_sec`):** Automatically locks or disconnects idle sessions.
+- **Session Shadowing:** Additional authenticated clients (or invite-token holders) can attach to an active session in **view-only** (`read_only=true`) or **full-control** mode, gated by owner consent.
+
+### 3. Wire Protocol (`0x52 0x44 0x50 0x03`) & Transports
+- **Frame Format:** `10-byte` little-endian header (`magic[3] + version[1] + reserved[1] + type[1] + payload_len[4]`) + payload.
+- **Video:** `64×64` dirty-tile diffing (`SCREEN_FRAME` `0x05`); idle frames transmit `0` bytes; payloads compressed with `zlib` (`0x02`) or `lz4` (`0x01`).
+- **Authentication & Invites:** Linux PAM (`AUTH_REQUEST` `0x01` / `AUTH_RESPONSE` `0x02` / `AUTH_OK` `0x03` / `AUTH_FAIL` `0x04`) with per-IP rate limiting, plus unique expiring invite tokens (`INVITE_CREATE` `0x10` / `INVITE_TOKEN` `0x11`).
+- **Channels:** Input (`0x06`–`0x09`), keepalive (`0x0C`/`0x0D`), clipboard (`0x0E`/`0x0F`), audio (`0x12`), file transfer (`0x13`/`0x14`), session list (`0x15`).
+- **Transports:** Raw TCP / TLS (`3389`), WebSocket binary (`3390`, `ws://` / `wss://`), SSH port-forwarding, and native client plugin (`LINUXRDP`).
+
+
+### 4. Copy-on-Write (CoW) Session Profile Overlay
+- For `multi` virtual sessions, `$HOME` is mounted via `overlayfs`:
+  - `lowerdir`: the user's real `$HOME` (shared base settings, bookmarks, extensions).
+  - `upperdir` / `workdir`: per-session ephemeral directory under `/tmp/linuxrdp-gnome-<session>/overlay/`.
+- Single-instance lock files and sockets stay isolated per session without requiring application-specific flags.
+
+### 5. Future Options
+- **Single-Application Window Streaming:** Stream individual application windows seamlessly into the client's local desktop rather than a full desktop compositor.
+- **Portable Profile Containers:** Dynamically attach a user's profile directory or disk image from network storage into whichever session host they connect to, using mount/user namespaces.
+
+
+### 6. Protocol Separation: Text Terminals vs. Heavy Desktops
+- **Text / Terminal Connections (`/ws-terminal` — SSH, TTY):**
+  - Bypass all video/image/tile pipelines; stream raw UTF-8 text frames directly over WebSocket.
+- **Heavy Desktop Connections (`/ws-rdtp` & `/websocket-tunnel` — RDTP, RDP, VNC):**
+  - Proxy/gateway handles protocol translation and encoding:
+    - **Binary Canvas Mode (`/ws-rdtp`):** Sends `<x:u16, y:u16, mime:u8> + bytes` over binary WebSocket (`0x02`) for GPU `createImageBitmap()` / WebCodecs `VideoDecoder` (zero base64 overhead).
+    - **Molcajete Text Mode (`/websocket-tunnel`):** Sends bounding-box merged JPEG/PNG Guacamole instructions.

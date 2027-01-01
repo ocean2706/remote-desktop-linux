@@ -10,6 +10,7 @@ For production, replace the tkinter rendering with pygame/Qt for better performa
 
 import hashlib
 import socket
+import ssl
 import struct
 import sys
 import threading
@@ -28,7 +29,12 @@ def parse_args():
     parser.add_argument("--port", type=int, default=3389)
     parser.add_argument("--session", "--s", dest="session_name", default=None)
     parser.add_argument("--console", action="store_true", default=False)
+    parser.add_argument("--username", "-u", default="")
     parser.add_argument("--password", default=None)
+    parser.add_argument("--invite", default="")
+    parser.add_argument("--read-only", action="store_true", default=False)
+    parser.add_argument("--tls", action="store_true", default=False, help="Enable TLS")
+    parser.add_argument("--tls-ca", default=None, help="CA bundle PEM for TLS")
 
     # Display options (mirrors server tunables)
     parser.add_argument("--width", type=int, default=1920)
@@ -41,31 +47,42 @@ def parse_args():
 class RDPClient:
     """Full client implementing the protocol + display + input capture."""
 
-    def __init__(self, host: str, port: int = 3389):
+    def __init__(self, host: str, port: int = 3389, use_tls: bool = False, tls_ca: str | None = None):
         self.host = host
         self.port = port
+        self.use_tls = use_tls
+        self.tls_ca = tls_ca
         self.sock: socket.socket | None = None
         self._running = False
+        self._fb = bytearray()
+        self._fb_size = (0, 0)
 
     def connect(self) -> bool:
-        """Open TCP connection to the server."""
+        """Open TCP (optionally TLS) connection to the server."""
         try:
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.sock.connect((self.host, self.port))
-            print(f"[client] Connected to {self.host}:{self.port}")
+            raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            raw_sock.connect((self.host, self.port))
+            if self.use_tls:
+                ctx = ssl.create_default_context(cafile=self.tls_ca)
+                if not self.tls_ca:
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
+                self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+            else:
+                self.sock = raw_sock
+            print(f"[client] Connected to {self.host}:{self.port}{' (TLS)' if self.use_tls else ''}")
             return True
         except (ConnectionRefusedError, OSError) as e:
             print(f"[client] Connection failed: {e}")
             return False
 
-    def authenticate(self, password: str | None = None) -> bool:
+    def authenticate(self, password: str | None = None, username: str = "",
+                     session_name: str = "", read_only: bool = False, invite_token: str = "") -> bool:
         """Perform auth handshake if server requires it."""
-        if not password:
-            # Skip auth — either no auth required or user didn't provide one
+        if not password and not invite_token:
             return True
 
         try:
-            # Receive AUTH_REQUEST frame from server
             decoded = self._recv_frame(timeout=5.0)
             if not decoded:
                 return False
@@ -73,12 +90,20 @@ class RDPClient:
             if ftype != proto.FrameType.AUTH_REQUEST:
                 return False
 
-            # Build response: SHA-256 hex digest matching rdp_server.py
-            pw_hash = hashlib.sha256(password.encode()).hexdigest().encode()
-            resp_payload = struct.pack("<I", 0) + pw_hash
+            if username or invite_token:
+                resp_payload = proto.encode_auth_credentials(
+                    username=username,
+                    password=password or "",
+                    session_name=session_name,
+                    read_only=read_only,
+                    invite_token=invite_token,
+                )
+            else:
+                pw_hash = hashlib.sha256(password.encode()).hexdigest().encode()
+                resp_payload = struct.pack("<I", 0) + pw_hash
+
             self.sock.sendall(proto.encode_frame(proto.FrameType.AUTH_RESPONSE, resp_payload))
 
-            # Wait for AUTH_OK or AUTH_FAIL
             decoded2 = self._recv_frame(timeout=5.0)
             if not decoded2:
                 return False
@@ -115,12 +140,25 @@ class RDPClient:
                     if ftype == proto.FrameType.SCREEN_FRAME and on_frame:
                         try:
                             frame = proto.decode_screen_frame(payload)
-                            on_frame(frame.width, frame.height, frame.image_data)
+                            if (frame.width, frame.height) != self._fb_size:
+                                self._fb = bytearray(frame.width * frame.height * 3)
+                                self._fb_size = (frame.width, frame.height)
+                            proto.apply_dirty_tiles(
+                                self._fb, frame.width, frame.height,
+                                frame.dirty_rects, frame.image_data,
+                            )
+                            on_frame(frame.width, frame.height, bytes(self._fb))
                         except Exception as e:
                             print(f"[client] Frame decode error: {e}")
 
                     elif ftype == proto.FrameType.PING:
                         self.sock.sendall(proto.encode_frame(proto.FrameType.PONG, b"pong"))
+
+                    elif ftype == proto.FrameType.CLIPBOARD_SET and getattr(self, "on_clipboard", None):
+                        self.on_clipboard(proto.decode_clipboard(payload))
+
+                    elif ftype == proto.FrameType.INVITE_TOKEN:
+                        print(f"[client] Invite token: {payload.decode('utf-8', errors='replace')}", flush=True)
 
             except (ConnectionError, proto.ProtocolError) as e:
                 print(f"[client] Session error: {e}")
@@ -159,6 +197,20 @@ class RDPClient:
             self.sock.sendall(proto.encode_frame(
                 proto.FrameType.KEY_UP, proto.encode_key_event(keycode, False)
             ))
+        except (BrokenPipeError, OSError):
+            pass
+
+    def send_clipboard(self, text: str):
+        try:
+            self.sock.sendall(proto.encode_frame(
+                proto.FrameType.CLIPBOARD_SET, proto.encode_clipboard(text)
+            ))
+        except (BrokenPipeError, OSError):
+            pass
+
+    def request_clipboard(self):
+        try:
+            self.sock.sendall(proto.encode_frame(proto.FrameType.CLIPBOARD_REQUEST, b""))
         except (BrokenPipeError, OSError):
             pass
 
@@ -220,10 +272,10 @@ try:
     import tkinter as tk
 
     try:
-        from PIL import Image, ImageTk
-        HAS_PIL_TK = True
+        from PIL import Image
+        HAS_PIL = True
     except ImportError:
-        HAS_PIL_TK = False
+        HAS_PIL = False
 
     def render_loop(client: RDPClient):
         """Main loop with tkinter window for display."""
@@ -242,38 +294,55 @@ try:
         canvas.pack(fill=tk.BOTH, expand=True)
         canvas.focus_set()
 
-        status_text = canvas.create_text(
+        canvas.create_text(
             20, 20, anchor=tk.NW, fill="#d0d0d0",
             text=f"Connected to {client.host}:{client.port} — waiting for screen frames..."
         )
 
         photo = None  # hold reference to prevent GC
-        remote_size = [1, 1]
+        first_frame_logged = False
+        view_geom = {"w": 1, "h": 1, "draw_w": 1, "draw_h": 1, "off_x": 0, "off_y": 0}
 
         def update_ui(width: int, height: int, pixel_data: bytes):
-            nonlocal photo
+            nonlocal photo, first_frame_logged
             try:
                 if not root.winfo_exists():
                     return
-                remote_size[0] = max(1, width)
-                remote_size[1] = max(1, height)
+                if not first_frame_logged:
+                    first_frame_logged = True
+                    print(f"[client] First frame received: {width}x{height} ({len(pixel_data)} bytes)", flush=True)
+
                 win_w = max(1, canvas.winfo_width())
                 win_h = max(1, canvas.winfo_height())
 
-                if HAS_PIL_TK:
+                draw_w, draw_h = width, height
+                rgb_bytes = pixel_data
+                if HAS_PIL and win_w > 1 and win_h > 1 and (win_w != width or win_h != height):
+                    ratio = min(win_w / width, win_h / height)
+                    draw_w = max(1, int(width * ratio))
+                    draw_h = max(1, int(height * ratio))
                     img = Image.frombytes("RGB", (width, height), pixel_data)
-                    if win_w > 1 and win_h > 1 and (win_w != width or win_h != height):
-                        ratio = min(win_w / width, win_h / height)
-                        img = img.resize((max(1, int(width * ratio)), max(1, int(height * ratio))), Image.LANCZOS)
-                    photo = ImageTk.PhotoImage(img)
-                else:
-                    ppm = f"P6\n{width} {height}\n255\n".encode("ascii") + pixel_data
-                    photo = tk.PhotoImage(data=ppm, format="PPM")
+                    img = img.resize((draw_w, draw_h), Image.BILINEAR)
+                    rgb_bytes = img.tobytes("raw", "RGB")
+
+                ppm = f"P6\n{draw_w} {draw_h}\n255\n".encode("ascii") + rgb_bytes
+                photo = tk.PhotoImage(data=ppm, format="PPM")
+
+                off_x = max(0, (win_w - draw_w) // 2)
+                off_y = max(0, (win_h - draw_h) // 2)
+                view_geom.update(w=width, h=height, draw_w=draw_w, draw_h=draw_h, off_x=off_x, off_y=off_y)
 
                 canvas.delete("all")
                 canvas.create_image(win_w // 2, win_h // 2, image=photo, anchor=tk.CENTER)
             except Exception as e:
                 print(f"[render] Error updating display: {e}")
+
+        def map_coords(cx: int, cy: int) -> tuple[int, int]:
+            rx = int((cx - view_geom["off_x"]) * view_geom["w"] / max(1, view_geom["draw_w"]))
+            ry = int((cy - view_geom["off_y"]) * view_geom["h"] / max(1, view_geom["draw_h"]))
+            rx = max(0, min(view_geom["w"] - 1, rx))
+            ry = max(0, min(view_geom["h"] - 1, ry))
+            return rx, ry
 
         def on_frame(width, height, pixel_data):
             if client._running:
@@ -284,9 +353,12 @@ try:
 
         # ── Input capture via tkinter bindings ────────────────────────
         def on_mouse_move(event):
-            client.send_mouse_move(max(0, event.x), max(0, event.y))
+            rx, ry = map_coords(event.x, event.y)
+            client.send_mouse_move(rx, ry)
 
         def on_press(event):
+            rx, ry = map_coords(event.x, event.y)
+            client.send_mouse_move(rx, ry)
             button = {1: 1, 2: 2, 3: 3}.get(event.num, 1)
             client.send_mouse_click(button, True)
 
@@ -294,11 +366,19 @@ try:
             button = {1: 1, 2: 2, 3: 3}.get(event.num, 1)
             client.send_mouse_click(button, False)
 
+        def _keysym_from_event(event) -> int:
+            ks = getattr(event, "keysym_num", 0)
+            if ks and ks != 0:
+                return int(ks) & 0xFFFF
+            if event.char:
+                return ord(event.char)
+            return int(getattr(event, "keycode", 0)) & 0xFFFF
+
         def on_key(event):
-            client.send_key_down(ord(event.char) if event.char else event.keycode)
+            client.send_key_down(_keysym_from_event(event))
 
         def on_key_release(event):
-            client.send_key_up(ord(event.char) if event.char else event.keycode)
+            client.send_key_up(_keysym_from_event(event))
 
         canvas.bind("<Motion>", on_mouse_move)
         canvas.bind("<ButtonPress-1>", on_press)
@@ -328,11 +408,17 @@ except ImportError:
 def main():
     args = parse_args()
 
-    client = RDPClient(args.host, args.port)
+    client = RDPClient(args.host, args.port, use_tls=args.tls, tls_ca=args.tls_ca)
     if not client.connect():
         sys.exit(1)
 
-    if not client.authenticate(args.password):
+    if not client.authenticate(
+        args.password,
+        username=args.username,
+        session_name=args.session_name or "",
+        read_only=args.read_only,
+        invite_token=args.invite,
+    ):
         print("[client] Authentication failed")
         client.close()
         sys.exit(1)

@@ -39,6 +39,10 @@ class ServerConfig:
     quality: int = 85                       # JPEG quality for compressed transport (0-100)
     enable_compression: bool = True         # Enable LZ4/zlib compression over the wire
 
+    tls_cert: Optional[str] = None          # Path to TLS certificate PEM
+    tls_key: Optional[str] = None           # Path to TLS private key PEM
+    max_sessions_per_user: int = 3          # Max concurrent virtual sessions per user
+
     input_devices: list[str] = field(default_factory=list)  # /dev/input/eventN to read from (optional)
 
 
@@ -86,6 +90,10 @@ Examples:
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument("--quality", type=int, default=85)
     parser.add_argument("--no-compression", action="store_true", default=False)
+    parser.add_argument("--tls-cert", default=None, help="TLS certificate PEM path")
+    parser.add_argument("--tls-key", default=None, help="TLS private key PEM path")
+    parser.add_argument("--max-sessions-per-user", type=int, default=3,
+                        help="Max concurrent independent sessions per user (default: 3)")
 
     args = parser.parse_args()
 
@@ -104,6 +112,9 @@ Examples:
         capture_fps=args.fps,
         quality=args.quality,
         enable_compression=not args.no_compression,
+        tls_cert=args.tls_cert,
+        tls_key=args.tls_key,
+        max_sessions_per_user=args.max_sessions_per_user,
     )
 
     # Derive session config from server flags
