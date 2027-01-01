@@ -312,7 +312,7 @@ The server supports two configurable session behaviors per deployment or user po
 - **Video:** `64×64` dirty-tile diffing (`SCREEN_FRAME` `0x05`); idle frames transmit `0` bytes; payloads compressed with `zlib` (`0x02`) or `lz4` (`0x01`).
 - **Authentication & Invites:** Linux PAM (`AUTH_REQUEST` `0x01` / `AUTH_RESPONSE` `0x02` / `AUTH_OK` `0x03` / `AUTH_FAIL` `0x04`) with per-IP rate limiting, plus unique expiring invite tokens (`INVITE_CREATE` `0x10` / `INVITE_TOKEN` `0x11`).
 - **Channels:** Input (`0x06`–`0x09`), keepalive (`0x0C`/`0x0D`), clipboard (`0x0E`/`0x0F`), audio (`0x12`), file transfer (`0x13`/`0x14`), session list (`0x15`).
-- **Transports:** Raw TCP / TLS (`3389`), WebSocket binary (`3390`, `ws://` / `wss://`), SSH port-forwarding, and native client plugin (`LINUXRDP`).
+- **Transports:** Raw TCP / TLS (`4489`), WebSocket binary (`8080`/`8443`, `ws://` / `wss://`), SSH port-forwarding, and native Remmina plugin (`remmina-plugin-linuxrdp`).
 
 
 ### 4. Copy-on-Write (CoW) Session Profile Overlay
@@ -333,3 +333,19 @@ The server supports two configurable session behaviors per deployment or user po
   - Proxy/gateway handles protocol translation and encoding:
     - **Binary Canvas Mode (`/ws-rdtp`):** Sends `<x:u16, y:u16, mime:u8> + bytes` over binary WebSocket (`0x02`) for GPU `createImageBitmap()` / WebCodecs `VideoDecoder` (zero base64 overhead).
     - **Molcajete Text Mode (`/websocket-tunnel`):** Sends bounding-box merged JPEG/PNG Guacamole instructions.
+
+
+---
+
+## Latest Protocol & Session Verification
+
+### Unit Tests (`python3 test_protocol.py`)
+- **Result:** `8 passed, 0 failed`
+  - Frame encode/decode round-trip (120 bytes)
+  - Auth request/response (challenge-response)
+  - Screen frame with 2 dirty rects
+  - Input events (mouse move/click, key up/down)
+  - Incomplete/truncated frame handling (returns `None`)
+  - Ping/pong keepalive
+  - Clipboard & auth credentials round-trip
+  - Dirty-tile diff & patch
