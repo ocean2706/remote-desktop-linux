@@ -151,12 +151,12 @@ async def _bridge_binary_rdtp(ws_reader: asyncio.StreamReader, ws_writer: asynci
                 if max_x > min_x and max_y > min_y:
                     region = fb.crop((min_x, min_y, max_x, max_y))
                     bio = io.BytesIO()
-                    if (max_x - min_x) * (max_y - min_y) > 128 * 128:
+                    if (max_x - min_x) * (max_y - min_y) > 64 * 64:
                         mime_id = 0
-                        region.save(bio, format="JPEG", quality=75)
+                        region.save(bio, format="JPEG", quality=60)
                     else:
                         mime_id = 1
-                        region.save(bio, format="PNG", compress_level=1)
+                        region.save(bio, format="PNG", compress_level=6)
                     pkt = struct.pack("<HHB", min_x, min_y, mime_id) + bio.getvalue()
                     ws_writer.write(_encode_ws_frame(0x02, pkt))
                     await ws_writer.drain()
@@ -295,12 +295,12 @@ async def _bridge_molcajete_rdtp(ws_reader: asyncio.StreamReader, ws_writer: asy
                 if max_x > min_x and max_y > min_y:
                     region = fb.crop((min_x, min_y, max_x, max_y))
                     bio = io.BytesIO()
-                    if (max_x - min_x) * (max_y - min_y) > 128 * 128:
+                    if (max_x - min_x) * (max_y - min_y) > 64 * 64:
                         mime = "image/jpeg"
-                        region.save(bio, format="JPEG", quality=75)
+                        region.save(bio, format="JPEG", quality=60)
                     else:
                         mime = "image/png"
-                        region.save(bio, format="PNG", compress_level=1)
+                        region.save(bio, format="PNG", compress_level=6)
                     b64 = base64.b64encode(bio.getvalue()).decode("ascii")
                     batch.append(_encode_ws_frame(0x01, encode_guac_instruction("img", "0", "12", "0", mime, str(min_x), str(min_y)).encode("utf-8")))
                     batch.append(_encode_ws_frame(0x01, encode_guac_instruction("blob", "0", b64).encode("utf-8")))

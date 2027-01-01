@@ -33,10 +33,10 @@ class ServerConfig:
 
     xfb_width: int = 1920                   # Xvfb width when headless
     xfb_height: int = 1080
-    xfb_depth: int = 24                     # Color depth for virtual framebuffer
+    xfb_depth: int = 16                     # Color depth for virtual framebuffer (16-bit default)
 
-    capture_fps: float = 30.0               # Target screen update rate
-    quality: int = 85                       # JPEG quality for compressed transport (0-100)
+    capture_fps: float = 25.0               # Target screen update rate (max 25 fps)
+    quality: int = 60                       # JPEG quality for compressed transport (0-100)
     enable_compression: bool = True         # Enable LZ4/zlib compression over the wire
 
     tls_cert: Optional[str] = None          # Path to TLS certificate PEM
@@ -86,9 +86,9 @@ Examples:
     # Tunables
     parser.add_argument("--width", type=int, default=1920)
     parser.add_argument("--height", type=int, default=1080)
-    parser.add_argument("--depth", type=int, default=24)
-    parser.add_argument("--fps", type=float, default=30.0)
-    parser.add_argument("--quality", type=int, default=85)
+    parser.add_argument("--depth", type=int, default=16)
+    parser.add_argument("--fps", type=float, default=25.0)
+    parser.add_argument("--quality", type=int, default=60)
     parser.add_argument("--no-compression", action="store_true", default=False)
     parser.add_argument("--tls-cert", default=None, help="TLS certificate PEM path")
     parser.add_argument("--tls-key", default=None, help="TLS private key PEM path")
